@@ -1,0 +1,126 @@
+name: 'TRON Energy Rental — PowerSun.vip'
+description: 'Rent TRON Energy before deploying smart contracts or sending transactions. Save 20-50% vs burning TRX.'
+author: 'PowerSun.vip'
+
+branding:
+  icon: 'zap'
+  color: 'yellow'
+
+inputs:
+  target-address:
+    description: 'TRON address to delegate energy to (T-address, 34 chars)'
+    required: true
+  tx-count:
+    description: 'Number of transactions worth of energy to rent'
+    required: false
+    default: '1'
+  tx-type:
+    description: 'Transaction type: trc20_transfer, trc20_transfer_new, trc10_transfer, contract_call'
+    required: false
+    default: 'trc20_transfer'
+  duration:
+    description: 'Duration in minutes: 5, 10, 15, 30, 60, 120, 1440, 10080'
+    required: false
+    default: '30'
+  api-key:
+    description: 'PowerSun API key (ps_* format). Use GitHub Secrets.'
+    required: true
+  max-price-trx:
+    description: 'Maximum acceptable total price in TRX. Order rejected if cost exceeds.'
+    required: false
+  estimate-only:
+    description: 'If true, only estimate cost without buying'
+    required: false
+    default: 'false'
+
+outputs:
+  order-id:
+    description: 'Order ID (UUID) of the energy purchase'
+  status:
+    description: 'Order status: pending, active, completed, failed'
+  cost-trx:
+    description: 'Total cost in TRX'
+  energy-amount:
+    description: 'Amount of energy rented'
+  savings-percent:
+    description: 'Savings vs burning TRX (%)'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Rent TRON Energy
+      shell: bash
+      env:
+        POWERSUN_API_KEY: ${{ inputs.api-key }}
+        TARGET_ADDRESS: ${{ inputs.target-address }}
+        TX_COUNT: ${{ inputs.tx-count }}
+        TX_TYPE: ${{ inputs.tx-type }}
+        DURATION: ${{ inputs.duration }}
+        MAX_PRICE_TRX: ${{ inputs.max-price-trx }}
+        ESTIMATE_ONLY: ${{ inputs.estimate-only }}
+      run: |
+        set -euo pipefail
+
+        API_URL="https://powersun.vip/api/v2/agent"
+
+        # Step 1: Estimate cost
+        echo "::group::Estimating energy cost"
+        ESTIMATE=$(curl -sf \
+          -H "Content-Type: application/json" \
+          -H "X-API-Key: $POWERSUN_API_KEY" \
+          -d "{\"txCount\": $TX_COUNT, \"txType\": \"$TX_TYPE\", \"durationMinutes\": $DURATION}" \
+          "$API_URL/estimate")
+
+        COST_TRX=$(echo "$ESTIMATE" | jq -r '.pricing.totalCostTrx')
+        ENERGY=$(echo "$ESTIMATE" | jq -r '.estimate.totalEnergyNeeded')
+        SAVINGS=$(echo "$ESTIMATE" | jq -r '.pricing.savingsPercent')
+
+        echo "Energy needed: $ENERGY"
+        echo "Cost: $COST_TRX TRX"
+        echo "Savings vs burn: ${SAVINGS}%"
+        echo "::endgroup::"
+
+        echo "savings-percent=$SAVINGS" >> "$GITHUB_OUTPUT"
+        echo "energy-amount=$ENERGY" >> "$GITHUB_OUTPUT"
+        echo "cost-trx=$COST_TRX" >> "$GITHUB_OUTPUT"
+
+        if [ "$ESTIMATE_ONLY" = "true" ]; then
+          echo "Estimate-only mode. Skipping purchase."
+          echo "status=estimated" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Step 2: Check max price
+        if [ -n "$MAX_PRICE_TRX" ]; then
+          EXCEEDS=$(echo "$COST_TRX > $MAX_PRICE_TRX" | bc -l 2>/dev/null || echo "0")
+          if [ "$EXCEEDS" = "1" ]; then
+            echo "::error::Cost ($COST_TRX TRX) exceeds max price ($MAX_PRICE_TRX TRX)"
+            exit 1
+          fi
+        fi
+
+        # Step 3: Buy energy
+        echo "::group::Purchasing energy"
+        BUY_BODY="{\"targetAddress\": \"$TARGET_ADDRESS\", \"txCount\": $TX_COUNT, \"txType\": \"$TX_TYPE\", \"durationMinutes\": $DURATION"
+        if [ -n "$MAX_PRICE_TRX" ]; then
+          BUY_BODY="$BUY_BODY, \"maxPriceTrx\": $MAX_PRICE_TRX"
+        fi
+        BUY_BODY="$BUY_BODY}"
+
+        RESULT=$(curl -sf \
+          -H "Content-Type: application/json" \
+          -H "X-API-Key: $POWERSUN_API_KEY" \
+          -d "$BUY_BODY" \
+          "$API_URL/buy-energy")
+
+        ORDER_ID=$(echo "$RESULT" | jq -r '.order.orderId')
+        STATUS=$(echo "$RESULT" | jq -r '.order.status')
+
+        echo "Order ID: $ORDER_ID"
+        echo "Status: $STATUS"
+        echo "::endgroup::"
+
+        echo "order-id=$ORDER_ID" >> "$GITHUB_OUTPUT"
+        echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+
+        echo "✅ Energy rented successfully! Order: $ORDER_ID"
